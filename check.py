@@ -186,6 +186,9 @@ def loads_from_elsewhere() -> list[str]:
     for path in sorted(list(HERE.glob("*.html")) + list(HERE.glob("*/*.html"))):
         text = path.read_text()
         for tag in re.findall(r"<(?:script|img|link|source|iframe|video|audio)\b[^>]*>", text):
+            # A canonical link names the page's own address for search engines, and loads nothing.
+            if 'rel="canonical"' in tag:
+                continue
             if m := re.search(r'(?:src|href)="((?:https?:)?//[^"]+)"', tag):
                 problems.append(f"{path.relative_to(HERE)}: loads {m.group(1)} from another site")
     for path in sorted(list(HERE.glob("lib/*.js")) + list(HERE.glob("*/main.js")) + list(HERE.glob("*.js"))):
