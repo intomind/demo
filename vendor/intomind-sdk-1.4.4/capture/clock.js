@@ -6,7 +6,7 @@
  * fitted against the monotonic one, which cannot step, and the wall clock
  * read beside it is the anchor that carries the fit back into the time a
  * recording is written in. While a stream runs the fit that dates its
- * samples is held still, so a recording is on one ruler from its first
+ * samples is held still, so a recording is on one timeline from its first
  * sample to its last. Exchanges keep arriving and what they say is reported
  * beside it. A step of the wall clock is found between anchors and written
  * down, never smoothed into the samples.
@@ -30,6 +30,20 @@ export function hostClocks() {
     const monotonic = p !== undefined ? p.now() / 1000 : Date.now() / 1000;
     return { monotonic, realtime: Date.now() / 1000 };
 }
+/** Which reference point each clock of a daisy chain shares, kept beside the clocks rather than on them, so a clock's surface stays the library's. */
+const FRAMES = new WeakMap();
+/** A reference point no device has anchored yet. Internal. */
+export function newFrame() {
+    return { anchor: null };
+}
+/** Place `clock`'s host times on `frame` from its next fit on, as the library's `Session` places a device it connects. Internal. */
+export function joinFrame(clock, frame) {
+    FRAMES.set(clock, frame);
+}
+/** The reference point `clock` shares, if it was joined to one. Internal. */
+export function frameOf(clock) {
+    return FRAMES.get(clock);
+}
 /** The map from device time to host time: the exchanges, the fit, and whether the fit is being held still under a running stream. */
 export class Clock {
     #tickHz;
@@ -39,6 +53,8 @@ export class Clock {
     #pinned = null;
     #frameOffset = 0.0;
     #frameMono = null;
+    /** The anchor the frame was taken from: this clock's first, or its daisy chain's. */
+    #frameAnchor = null;
     #learned = null;
     #frozen = false;
     /** A clock for a device whose time runs at `tickHz`, with no exchange taken: the device's own seconds until one is. */
@@ -75,13 +91,30 @@ export class Clock {
     monoTime(deviceTicks) {
         return (Number(deviceTicks) / this.#tickHz) * this.#skew + this.#offset;
     }
-    /** Device ticks on the wall clock of the first exchange: one continuous ruler, whatever the wall clock did afterwards. */
+    /**
+     * Device ticks on the wall clock of the first exchange, the daisy chain's
+     * first for a device connected through one: one continuous timeline,
+     * whatever the wall clock did afterwards, and every device of one chain
+     * on the same one.
+     */
     hostTime(deviceTicks) {
         return this.monoTime(deviceTicks) + this.#frameOffset;
     }
-    /** (wall clock, monotonic) for every exchange. */
+    /**
+     * (wall clock, monotonic) for every exchange. A device connected through
+     * a daisy chain places its samples on the chain's first anchor, which
+     * another device of the chain may have taken, and then that anchor is listed
+     * too, in monotonic order, so a recording's anchors always hold the one
+     * its samples were placed on.
+     */
     anchors() {
-        return this.#syncs.map((s) => [s.host, s.mono]);
+        let out = this.#syncs.map((s) => [s.host, s.mono]);
+        const frame = this.#frameAnchor;
+        if (frame !== null && !out.some(([t, m]) => t === frame[0] && m === frame[1])) {
+            out = [...out, [frame[0], frame[1]]];
+            out.sort((x, y) => (x[1] < y[1] ? -1 : x[1] > y[1] ? 1 : 0));
+        }
+        return out;
     }
     #fit() {
         const syncs = this.#syncs;
@@ -120,8 +153,20 @@ export class Clock {
         this.#learned = { skew, offset, pinned };
         if (this.#frozen)
             return;
-        this.#frameMono = first.mono;
-        this.#frameOffset = first.host - first.mono;
+        // The frame is this clock's first anchor, or its daisy chain's. Each
+        // device of a chain on its own first anchor put two devices on two
+        // timelines, apart by however far the wall clock moved between their
+        // connections.
+        let frame = [first.host, first.mono];
+        const shared = FRAMES.get(this);
+        if (shared !== undefined) {
+            if (shared.anchor === null)
+                shared.anchor = frame;
+            frame = shared.anchor;
+        }
+        this.#frameAnchor = frame;
+        this.#frameMono = frame[1];
+        this.#frameOffset = frame[0] - frame[1];
         this.#skew = skew;
         this.#offset = offset;
         this.#pinned = pinned;

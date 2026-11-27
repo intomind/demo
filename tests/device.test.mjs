@@ -4,7 +4,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { protocol as P } from "../vendor/intomind-sdk-1.4.3/index.js";
+import { protocol as P } from "../vendor/intomind-sdk-1.4.4/index.js";
 import { Device, MOVED, ANOTHER_PROGRAM, RECONNECTING, OUT_OF_REACH, NO_ANSWER, CHOOSE, BLUETOOTH_OFF, USB } from "../lib/device.js";
 
 const NAMES = Object.fromEntries(Object.entries(P.OPCODES).map(([name, op]) => [op, name]));
@@ -417,6 +417,24 @@ test("asking for embeddings again does not double them", async () => {
   await device.embeddings();
   await device.stopEmbeddings();
   await device.embeddings();
+  assert.equal(d.chars.get(P.EMBEDDINGS).heard.size, 1);
+});
+
+test("embeddings asked for after a reconnect end the browser's old subscription before they start one", async () => {
+  const d = stand_in();
+  page(d.bluetooth);
+  const device = new Device(QUICK);
+  await device.connect();
+  await device.embeddings();
+  d.vanish();
+  await settle(30);
+  d.state.off = false;
+  await settle(150);
+  assert.ok(device.connected);
+  const from = d.log.length;
+  await device.embeddings();
+  const asked = d.log.slice(from).filter((l) => l.endsWith(P.EMBEDDINGS));
+  assert.deepEqual(asked, [`unsubscribe ${P.EMBEDDINGS}`, `subscribe ${P.EMBEDDINGS}`]);
   assert.equal(d.chars.get(P.EMBEDDINGS).heard.size, 1);
 });
 
