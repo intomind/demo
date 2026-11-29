@@ -4,17 +4,18 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { protocol as P } from "../vendor/intomind-sdk-1.4.4/index.js";
+import { protocol as P } from "../vendor/intomind-sdk-1.4.5/index.js";
 import { Device, MOVED, ANOTHER_PROGRAM, RECONNECTING, OUT_OF_REACH, NO_ANSWER, CHOOSE, BLUETOOTH_OFF, USB } from "../lib/device.js";
 
 const NAMES = Object.fromEntries(Object.entries(P.OPCODES).map(([name, op]) => [op, name]));
 
 // Made-up values: four channels, as the public pages say, and nothing else from a real device.
-const INFO = P.encodeDeviceInfo({
+const FIELDS = {
   protocol: [1, 4], firmware: [0, 0, 1], channels: 4, adcBits: 24, tickHz: 1000, vrefUv: 1_000_000,
   capabilities: P.CAPABILITIES.model | P.CAPABILITIES.heads | P.CAPABILITIES.embeddings,
   supportedRates: 0, deviceId: "0000000000000001",
-});
+};
+const INFO = P.encodeDeviceInfo(FIELDS);
 const MODEL = P.encodeModelInfo({ modelState: 2, encoderId: "0000000000000002", weightsVersion: [0, 0, 1], tokensPerChannel: 1 });
 
 /** Quick to give up, for tests that reconnect. */
@@ -50,13 +51,18 @@ class Characteristic extends EventTarget {
  * connection hands out new characteristics. Two tabs pass the same `state`
  * and `log`, being two views of one device.
  */
-function stand_in({ state = { streaming: false, usb: false, off: false }, log = [] } = {}) {
+function stand_in({ state = { streaming: false, usb: false, off: false }, log = [], info = INFO, model = MODEL } = {}) {
   const device = new EventTarget();
+  // From firmware 1.4.7 the device takes DISCONNECT: it answers ok, then ends
+  // the link from its own side. Before 1.4.7 it answers that the request is
+  // not valid, and nothing more.
+  const [major, minor, patch] = P.decodeDeviceInfo(info).firmware;
+  const ends = major > 1 || (major === 1 && (minor > 4 || (minor === 4 && patch >= 7)));
   let chars = new Map();
   const fresh = () => {
     chars = new Map();
     const add = (uuid, value) => { const c = new Characteristic(uuid, log, value); chars.set(uuid, c); return c; };
-    add(P.DEVICE_INFO, INFO);
+    add(P.DEVICE_INFO, info);
     const control = add(P.CONTROL);
     const answers = add(P.CONTROL_RESPONSE);
     for (const uuid of [P.EEG_DATA, P.STATUS, P.PREDICTIONS, P.EMBEDDINGS]) add(uuid);
@@ -67,9 +73,20 @@ function stand_in({ state = { streaming: false, usb: false, off: false }, log = 
       let payload;
       if (op === P.OPCODES.start_stream) state.streaming = true;
       if (op === P.OPCODES.stop_stream) { code = state.streaming ? 0 : 4; state.streaming = false; }
-      if (op === P.OPCODES.get_model_info) payload = MODEL;
-      queueMicrotask(() => answers.notify(P.encodeResponse(op, code, payload)));
+      if (op === P.OPCODES.get_model_info) payload = model;
+      if (op === P.OPCODES.disconnect) code = ends ? 0 : 1;
+      queueMicrotask(() => {
+        answers.notify(P.encodeResponse(op, code, payload));
+        if (op === P.OPCODES.disconnect && ends) end();
+      });
     };
+  };
+  /** The device ends the link from its own side. */
+  const end = () => {
+    if (!server.connected) return;
+    server.connected = false;
+    log.push("ended by the device");
+    device.dispatchEvent(new Event("gattserverdisconnected"));
   };
   const server = {
     connected: false,
@@ -275,12 +292,112 @@ test("Disconnect stops what the page started, ends its subscriptions, then drops
   d.log.length = 0;
   await device.disconnect();
   assert.equal(d.log[0], "write stop_stream");
+  assert.equal(d.log[1], "write disconnect", "the device is asked to end the link, and one before 1.4.7 says it cannot, so the page drops it");
   assert.equal(d.log.at(-1), "drop");
-  assert.ok(d.log.slice(1, -1).every((l) => l.startsWith("unsubscribe")));
+  assert.ok(d.log.slice(2, -1).every((l) => l.startsWith("unsubscribe")));
   assert.deepEqual(words, [null], "nothing to explain when the person asked");
   assert.equal(locks.holders.size, 0);
   await device.connect();
   assert.equal(d.bluetooth.asked, 2, "connecting again opens the chooser, in case it is another device");
+});
+
+/** Made-up values, as FIELDS, on firmware 1.4.7. */
+const INFO_147 = P.encodeDeviceInfo({ ...FIELDS, firmware: [1, 4, 7] });
+const askedToEnd = (log) => log.filter((l) => l === "write disconnect").length;
+
+/** Hold the stand-in's connects until `open` is called, as a slow radio does. */
+function slow(d) {
+  let open;
+  const gate = new Promise((r) => { open = r; });
+  const connect = d.server.connect;
+  const held = { asked: 0, open: () => open() };
+  d.server.connect = () => { held.asked += 1; return gate.then(connect); };
+  return held;
+}
+
+test("from firmware 1.4.7, Disconnect asks the device to end the link, and the device ends it", async () => {
+  const d = stand_in({ info: INFO_147 });
+  const locks = page(d.bluetooth);
+  const device = new Device();
+  const words = said(device);
+  await device.connect();
+  await device.start();
+  d.log.length = 0;
+  await device.disconnect();
+  assert.deepEqual(d.log.slice(0, 3), ["write stop_stream", "write disconnect", "ended by the device"]);
+  assert.ok(d.log.slice(3).every((l) => l.startsWith("unsubscribe")));
+  assert.ok(!d.server.connected);
+  assert.deepEqual(words, [null], "nothing to explain when the person asked");
+  assert.equal(locks.holders.size, 0);
+});
+
+test("from firmware 1.4.7, a link another program or another tab may be using is let go with nothing asked of the device", async () => {
+  // Another program is subscribed.
+  {
+    const d = stand_in({ info: INFO_147 });
+    page(d.bluetooth);
+    const device = new Device();
+    const words = said(device);
+    await device.connect();
+    await device.start();
+    d.packet(0);
+    d.packet(0);
+    await settle();
+    assert.deepEqual(words, [ANOTHER_PROGRAM]);
+    assert.ok(!d.server.connected, "this page's own hold has ended");
+    assert.equal(askedToEnd(d.log), 0, "another program: the link is left to it");
+  }
+  // Another tab takes the device.
+  {
+    const a = stand_in({ info: INFO_147 });
+    const b = stand_in({ info: INFO_147, state: a.state, log: a.log });
+    const locks = page(a.bluetooth);
+    const first = new Device();
+    await first.connect();
+    page(b.bluetooth, locks);
+    const second = new Device();
+    await second.connect();
+    await settle();
+    assert.ok(first.moved && !a.server.connected && second.connected);
+    assert.equal(askedToEnd(a.log), 0, "another tab: the link is left to it");
+  }
+  // Another tab takes it while this one is still connecting.
+  {
+    const a = stand_in({ info: INFO_147 });
+    const b = stand_in({ info: INFO_147, state: a.state, log: a.log });
+    const locks = page(a.bluetooth);
+    const radio = slow(a);
+    const first = new Device();
+    const firstTry = first.connect();
+    await settle();
+    assert.equal(radio.asked, 1, "the first tab is connecting");
+    page(b.bluetooth, locks);
+    const second = new Device();
+    await second.connect();
+    radio.open();
+    await assert.rejects(firstTry, { message: MOVED });
+    await settle();
+    assert.ok(second.connected && !a.server.connected);
+    assert.equal(askedToEnd(a.log), 0, "moved while connecting: the link is left to the other tab");
+  }
+  // A reconnect the person calls off while it is connecting.
+  {
+    const d = stand_in({ info: INFO_147 });
+    const locks = page(d.bluetooth);
+    const device = new Device(QUICK);
+    await device.connect();
+    const radio = slow(d);
+    d.vanish();
+    d.state.off = false;
+    await settle(30);
+    assert.equal(radio.asked, 1, "the page is connecting again");
+    await device.disconnect();
+    radio.open();
+    await settle(30);
+    assert.ok(!device.reconnecting && !device.connected && !d.server.connected);
+    assert.equal(askedToEnd(d.log), 0, "a reconnect called off: nothing is asked of the device");
+    assert.equal(locks.holders.size, 0);
+  }
 });
 
 test("leaving the page stops the stream with one write", async () => {
@@ -436,6 +553,29 @@ test("embeddings asked for after a reconnect end the browser's old subscription 
   const asked = d.log.slice(from).filter((l) => l.endsWith(P.EMBEDDINGS));
   assert.deepEqual(asked, [`unsubscribe ${P.EMBEDDINGS}`, `subscribe ${P.EMBEDDINGS}`]);
   assert.equal(d.chars.get(P.EMBEDDINGS).heard.size, 1);
+});
+
+test("a device with no working model: from firmware 1.4.7 the page says to install the model, before it to update the firmware", async () => {
+  // Firmware 1.4.7 with weights that did not verify: it claims the model, its model is not ready, and it has no heads or embeddings.
+  const now = stand_in({
+    info: P.encodeDeviceInfo({ ...FIELDS, firmware: [1, 4, 7], capabilities: P.CAPABILITIES.model }),
+    model: P.encodeModelInfo({ modelState: 1, encoderId: "0000000000000000", weightsVersion: [0, 0, 0], tokensPerChannel: 1 }),
+  });
+  page(now.bluetooth);
+  const device = new Device();
+  await device.connect();
+  const install = "Install its AI model with the Command Center, as the manual at docs.intomind.com explains, then press Connect again.";
+  await assert.rejects(device.predictions(1), { message: `This IntoMind One has no AI model to run heads on. ${install}` });
+  await assert.rejects(device.embeddings(), { message: `This IntoMind One can't send embeddings. ${install}` });
+
+  // Firmware 1.4.6 in the same state claims no model at all, and a model is installed only from 1.4.7.
+  const before = stand_in({ info: P.encodeDeviceInfo({ ...FIELDS, firmware: [1, 4, 6], capabilities: 0 }) });
+  page(before.bluetooth);
+  const older = new Device();
+  await older.connect();
+  const update = "Update its firmware, as the manual at docs.intomind.com explains, then press Connect again.";
+  await assert.rejects(older.predictions(1), { message: `This IntoMind One has no AI model to run heads on. ${update}` });
+  await assert.rejects(older.embeddings(), { message: `This IntoMind One can't send embeddings. ${update}` });
 });
 
 test("a refusal says what to do", async () => {
